@@ -1018,11 +1018,10 @@ impl MenuItem {
         }
     }
 
-    /// The index in `items` (a menu bar's top-level items) of its Window
-    /// menu: the first submenu holding a window role (`Minimize`, `Zoom` or
-    /// `Close`), at any depth; failing that, the first holding
-    /// `ToggleFullScreen`, which macOS menus usually put under View. macOS
-    /// lists the app's open windows at its end.
+    /// The top-level submenu where macOS lists the app's open windows.
+    /// Prefer the first with `Minimize` or `Zoom` at any depth, then the
+    /// first with `Close` (often in File), then the first with
+    /// `ToggleFullScreen` (often in View). Returns its index in `items`.
     #[doc(hidden)]
     pub fn window_menu(items: &[MenuItem]) -> Option<usize> {
         fn has_role(items: &[MenuItem], role: &impl Fn(MenuRole) -> bool) -> bool {
@@ -1038,7 +1037,8 @@ impl MenuItem {
                 _ => false,
             })
         };
-        first(&|r| matches!(r, MenuRole::Minimize | MenuRole::Zoom | MenuRole::Close))
+        first(&|r| matches!(r, MenuRole::Minimize | MenuRole::Zoom))
+            .or_else(|| first(&|r| r == MenuRole::Close))
             .or_else(|| first(&|r| r == MenuRole::ToggleFullScreen))
     }
 
@@ -1815,6 +1815,16 @@ mod tests {
             ]),
         ];
         assert_eq!(MenuItem::window_menu(&view_then_window), Some(2));
+        // Close in File must not capture the window list from Window.
+        for role in [MenuRole::Minimize, MenuRole::Zoom] {
+            let bar = [
+                sub(vec![action(Some(MenuRole::ToggleFullScreen))]),
+                sub(vec![action(Some(MenuRole::Close))]),
+                sub(vec![action(Some(role))]),
+            ];
+            assert_eq!(MenuItem::window_menu(&bar), Some(2), "{role:?}");
+            assert_eq!(MenuItem::window_menu(&bar[..2]), Some(1));
+        }
         // With no other window role, the menu holding full screen.
         assert_eq!(MenuItem::window_menu(&view_then_window[..2]), Some(1));
     }
