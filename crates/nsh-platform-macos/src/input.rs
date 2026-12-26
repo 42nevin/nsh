@@ -1942,32 +1942,53 @@ fn activate(surface: &Surface, node: nsh_core::NodeId, events: nsh_core::EventMa
     }
 }
 
-/// Whether `AXPress` presses `view`: it takes presses, is not disabled, the
-/// pointer could reach it and it is inside the newest modal, as Return and
-/// Space need ([`control_activation_target`]). Other views do not offer
-/// the action.
+/// Advertising and performing `AXPress` use the same live target. Pointer
+/// hit testing does not govern assistive activation.
 pub(crate) fn takes_accessibility_press(surface: &Surface, view: &NshView) -> bool {
-    {
-        let s = view.state();
-        if s.props().window_control.is_some() && !s.props().accessibility.state.disabled {
-            return true;
-        }
-        if s.props().accessibility.state.disabled {
+    let concealed = |s: &crate::view::ViewState| {
+        crate::access::reached(s) == crate::access::Reached::None
+            || s.live.as_ref().is_some_and(|live| live.dying())
+    };
+    let id = {
+        let Some(s) = view.try_state() else {
+            return false;
+        };
+        if s.props().accessibility.state.disabled || concealed(&s) {
             return false;
         }
-        // An `activate` action takes the press, as it does on the other
-        // platforms.
         let activate = s
             .props()
             .accessibility
             .actions
             .iter()
             .any(|action| &*action.name == "activate");
-        if !s.events.contains(EventKind::Press) && !activate {
+        if !activate
+            && s.props().window_control.is_none()
+            && !s.events.contains(EventKind::Press)
+            && !s.events.contains(EventKind::LongPress)
+        {
             return false;
         }
+        s.id
+    };
+    if view.ns().window().is_none() || view.ns().isHiddenOrHasHiddenAncestor() {
+        return false;
     }
-    view.can_target() && view.is_within(&crate::navigation::focus_scope(surface))
+    let mut parent = view.parent_view();
+    while let Some(ancestor) = parent {
+        if ancestor.try_state().is_none_or(|s| concealed(&s)) {
+            return false;
+        }
+        parent = ancestor.parent_view();
+    }
+    // A retained view can outlive its engine and a replacement can reuse
+    // its node id. NshView equality compares the native object pointers.
+    view.is_within(&crate::navigation::focus_scope(surface))
+        && surface
+            .mounter
+            .try_borrow()
+            .is_ok_and(|m| m.views.get(&id) == Some(view))
+        && surface.engine_running()
 }
 
 /// `AXPress` from an accessibility client (VoiceOver's VO-Space, UI
@@ -1990,7 +2011,15 @@ pub(crate) fn accessibility_press(surface: &Surface, view: &NshView) -> bool {
         crate::window::control_window(&surface, &window, control, false);
         return true;
     }
-    activate(surface, view.id(), view.state().events, "accessibility");
+    let events = view.state().events;
+    if events.contains(EventKind::Press) {
+        activate(surface, view.id(), events, "accessibility");
+    } else if events.contains(EventKind::LongPress) {
+        // Long-only controls offer the same AX button action, not a held pointer.
+        surface.event(view.id(), EventKind::LongPress, EventPayload::None);
+    } else {
+        return false;
+    }
     true
 }
 

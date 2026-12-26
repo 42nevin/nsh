@@ -974,10 +974,101 @@ mod macos {
 
         check_input_roles(&app, &root);
         check_control_targets(&app, &root);
+        check_presses(&app, &root, &window);
 
         app.stop();
         window.close();
         println!("accessibility: ok");
+    }
+
+    static PRESSES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+    #[component]
+    fn PressTargets() -> impl IntoElement {
+        let button = |id| {
+            view()
+                .test_id(id)
+                .role(AccessibilityRole::Button)
+                .h(px(24.0))
+        };
+        view()
+            .flex_1()
+            .child(
+                button("primary")
+                    .pointer_events(nsh_core::PointerEvents::None)
+                    .on_press(|| PRESSES.lock().unwrap().push("press"))
+                    .on_long_press(|| PRESSES.lock().unwrap().push("unexpected long")),
+            )
+            .child(button("long").on_long_press(|| PRESSES.lock().unwrap().push("long")))
+            .child(button("passive"))
+            .child(
+                button("disabled")
+                    .disabled(true)
+                    .on_press(|| panic!("disabled")),
+            )
+            .child(
+                view()
+                    .accessibility_elements_hidden(true)
+                    .child(button("concealed").on_press(|| panic!("concealed"))),
+            )
+            .child(
+                button("hidden")
+                    .accessibility_elements_hidden(true)
+                    .on_press(|| panic!("hidden")),
+            )
+    }
+
+    fn check_press(view: &NSView, expected: bool) {
+        // SAFETY: the mounted view implements NSAccessibility.
+        let allowed: bool = unsafe {
+            msg_send![view, isAccessibilitySelectorAllowed: sel!(accessibilityPerformPress)]
+        };
+        assert_eq!(allowed, expected, "advertisement: {view:?}");
+        assert_eq!(
+            view.accessibilityPerformPress(),
+            expected,
+            "invocation: {view:?}"
+        );
+    }
+
+    fn check_presses(app: &AppView, root: &NSView, window: &NSWindow) {
+        let mount = || {
+            app.load(Root::of::<PressTargets>().into());
+            until("press targets", || view_with_id(root, "hidden").is_some());
+            view_with_id(root, "primary").unwrap()
+        };
+        let primary = mount();
+        for id in ["passive", "disabled", "hidden", "concealed"] {
+            check_press(&view_with_id(root, id).unwrap(), false);
+        }
+        root.setHidden(true);
+        check_press(&primary, false);
+        root.setHidden(false);
+        window.setContentView(None);
+        check_press(&primary, false);
+        window.setContentView(Some(root));
+        check_press(&primary, true);
+        check_press(&view_with_id(root, "long").unwrap(), true);
+        until("the long-only action", || {
+            PRESSES.lock().unwrap().contains(&"long")
+        });
+        assert_eq!(*PRESSES.lock().unwrap(), ["press", "long"]);
+
+        // Even reattaching a retained view under the live root cannot route its
+        // recycled node id to the new engine.
+        let replacement = mount();
+        assert!(!std::ptr::eq(&*primary, &*replacement));
+        replacement.addSubview(&primary);
+        assert!(primary.window().is_some());
+        check_press(&primary, false);
+        primary.removeFromSuperview();
+        check_press(&replacement, true);
+        until("the replacement press", || {
+            PRESSES.lock().unwrap().len() >= 3
+        });
+        assert_eq!(*PRESSES.lock().unwrap(), ["press", "long", "press"]);
+        app.stop();
+        check_press(&replacement, false);
     }
 
     // ---- A hosted AppKit control in the Tab loop -------------------------
@@ -1005,16 +1096,25 @@ mod macos {
                 .w_full()
                 .on_press(|| {})
         };
-        view().flex_1().child(stop("outside")).child(
-            modal().animation(ModalAnimation::None).child(
+        view()
+            .flex_1()
+            .child(stop("outside"))
+            .child(
                 view()
-                    .p(px(8.0))
-                    .gap(px(8.0))
-                    .child(stop("before"))
-                    .child(native(HOSTED).test_id("host").h(px(24.0)).w_full())
-                    .child(stop("after")),
-            ),
-        )
+                    .test_id("outside-control")
+                    .h(px(24.0))
+                    .window_control(nsh_core::desktop::WindowControl::Minimize),
+            )
+            .child(
+                modal().animation(ModalAnimation::None).child(
+                    view()
+                        .p(px(8.0))
+                        .gap(px(8.0))
+                        .child(stop("before"))
+                        .child(native(HOSTED).test_id("host").h(px(24.0)).w_full())
+                        .child(stop("after")),
+                ),
+            )
     }
 
     /// A Tab or Shift-Tab key event as AppKit delivers it to the responder.
@@ -1105,6 +1205,8 @@ mod macos {
         );
         let host: Retained<NSView> =
             Retained::from(&*hosted_button(&root).expect("hosted Restore button"));
+        check_press(&outside, false);
+        check_press(&view_with_id(&root, "outside-control").unwrap(), false);
         // The window is never ordered front: real responder chain, no GUI.
         for (from, shift, to) in [
             (&host, false, &after),
