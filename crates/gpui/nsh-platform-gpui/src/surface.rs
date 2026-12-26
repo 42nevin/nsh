@@ -525,6 +525,7 @@ impl Surface {
     /// Stops the app and removes its views.
     pub(crate) fn stop(&self) {
         self.generation.set(self.generation.get() + 1);
+        crate::chrome::remove_menu(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
@@ -1107,6 +1108,85 @@ pub(crate) fn flush_all(cx: &mut gpui::App) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[cfg(feature = "js")]
+    #[test]
+    fn embedded_menu_keeps_only_the_current_drawn_choice() {
+        use nsh_core::{
+            ApproxTextEngine, Command, PayloadValue,
+            desktop::{DesktopCommand, MenuItem},
+        };
+        use nsh_engine::{Bundle, LocalEngine, Os};
+
+        struct Menus(Sender<DesktopCommand>);
+        impl MountSink for Menus {
+            fn submit(&self, batch: MountBatch) {
+                for item in batch.items {
+                    if let MountItem::Command {
+                        command: Command::Desktop(command),
+                        ..
+                    } = item
+                        && matches!(*command, DesktopCommand::SetMenu(_))
+                    {
+                        self.0.send(*command).unwrap();
+                    }
+                }
+            }
+        }
+
+        let mut config = EngineConfig::new(Bundle::source(
+            r#"
+            import { Menu } from "nsh/desktop";
+            Menu.setApplicationMenu([{label: "File", submenu: [
+                {label: "Old", onSelect: () => Menu.setApplicationMenu([])}
+            ]}]);
+            Menu.setApplicationMenu([{label: "File", submenu: [
+                {label: "Open", onSelect: () => Menu.setApplicationMenu(null)}
+            ]}]);
+        "#
+            .into(),
+        ));
+        config.environment.os = Os::Linux;
+        let surface = Surface::new(config.environment);
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, Menus(tx)).unwrap();
+        surface.control.replace(Some(engine.control()));
+        engine.pump();
+        let install = || {
+            let command = rx.try_recv().unwrap();
+            let DesktopCommand::SetMenu(Some(items)) = &command else {
+                panic!("expected a menu")
+            };
+            let mut ids = Vec::new();
+            MenuItem::each_action(items, &mut |action| ids.push(action.id));
+            assert_eq!(ids.len(), 1);
+            crate::chrome::command(&surface, &command);
+            ids[0]
+        };
+        let old = install();
+        let current = install();
+        engine.pump(); // Drain retirements before either choice.
+        let click = |id: u32| {
+            surface.event(
+                ROOT_ID,
+                EventKind::Menu,
+                EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+            )
+        };
+        click(old);
+        click(current);
+        engine.pump();
+        let replies: Vec<_> = rx.try_iter().collect();
+        assert!(
+            matches!(replies.as_slice(), [DesktopCommand::SetMenu(None)]),
+            "{replies:?}"
+        );
+        crate::chrome::command(&surface, &replies[0]);
+        engine.pump();
+        click(current);
+        engine.pump();
+        assert!(rx.is_empty(), "a cleared choice fired");
+    }
 
     /// Runs with the other window tests so all sinks share their GPUI queue.
     #[cfg(feature = "shot")]

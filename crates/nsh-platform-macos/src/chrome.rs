@@ -34,8 +34,9 @@
 //!   AppKit's standard actions with no target, so the responder chain
 //!   carries them out (the focused field's `copy:`, the application's
 //!   `terminate:`); an item with a role is never reported to the app.
-//!   Other items target an [`MenuTarget`] of the surface, which reports
-//!   their id as [`EventKind::Menu`]. Popup and context menus instead bind
+//!   Application actions target the engine that installed their menu;
+//!   tray and Dock items use the surface's [`MenuTarget`]. Both report
+//!   [`EventKind::Menu`]. Popup and context menus instead bind
 //!   items to a per-menu [`PopupMenuTarget`] and dispatch the chosen id
 //!   once AppKit's modal menu tracking loop exits. AppKit enables the items as it
 //!   validates the menu, as it does its own: a role is enabled when the
@@ -68,6 +69,7 @@ use nsh_core::{
     },
     geometry::{DevicePixels, Edges, Points, size},
 };
+use nsh_engine::{EngineControl, MenuLease};
 use objc2::{
     AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, Message, define_class,
     msg_send,
@@ -136,6 +138,58 @@ fn dispatch_menu_id(surface: &Surface, id: isize) {
     }
 }
 
+struct MenuOwner {
+    control: EngineControl,
+    _lease: MenuLease,
+}
+
+impl MenuOwner {
+    fn choose(&self, id: isize) {
+        if id > 0 {
+            self.control.dispatch_event(
+                ROOT_ID,
+                EventKind::Menu,
+                EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            );
+        }
+    }
+}
+
+define_class!(
+    /// Only a sender and lease: no surface lookup or reference back to the menu.
+    #[unsafe(super(NSObject))]
+    #[ivars = MenuOwner]
+    #[name = "NshApplicationMenuTarget"]
+    struct ApplicationMenuTarget;
+
+    unsafe impl NSObjectProtocol for ApplicationMenuTarget {}
+
+    impl ApplicationMenuTarget {
+        #[unsafe(method(menuItemChosen:))]
+        fn chosen(&self, item: &NSMenuItem) {
+            self.ivars().choose(item.tag());
+        }
+    }
+);
+
+#[derive(Clone)]
+struct MenuModel {
+    items: Arc<[MenuItem]>,
+    target: Retained<ApplicationMenuTarget>,
+}
+
+impl MenuModel {
+    fn new(items: Arc<[MenuItem]>, control: EngineControl) -> Self {
+        let target = ApplicationMenuTarget::alloc().set_ivars(MenuOwner {
+            _lease: control.retain_menu_callbacks(&items),
+            control,
+        });
+        // SAFETY: NSObject's initializer.
+        let target = unsafe { msg_send![super(target), init] };
+        Self { items, target }
+    }
+}
+
 define_class!(
     /// The target of a surface's menu items: reports the chosen item's tag
     /// (its id) to the surface with its key.
@@ -188,7 +242,7 @@ pub(crate) struct Chrome {
     /// The main menu it set (`setApplicationMenu`).
     menu: RefCell<Option<Retained<NSMenu>>>,
     /// That menu's items, made again with new labels ([`relabel`]).
-    menu_items: RefCell<Option<Arc<[MenuItem]>>>,
+    menu_model: RefCell<Option<MenuModel>>,
     /// The labels the core translates for this surface's language.
     pub(crate) labels: RefCell<MenuLabels>,
     /// The loads of the icons of that menu, given up with it.
@@ -244,6 +298,12 @@ pub(crate) struct TitleBar {
 }
 
 impl Chrome {
+    /// Snapshot the installed target before rebuilding. AppKit may reenter
+    /// during the rebuild, so no model borrow can span that work.
+    fn menu_for_relabel(&self) -> Option<MenuModel> {
+        self.menu_model.borrow().clone()
+    }
+
     /// Takes down the application menu the surface's app set
     /// (`setApplicationMenu`): its items and their icons' loads go, so an
     /// app loaded next starts with none, and the main menu it replaced
@@ -251,7 +311,7 @@ impl Chrome {
     /// may have replaced it since). Its items' ids are its engine's, which
     /// would be another app's actions. Calling it again does nothing.
     pub(crate) fn remove_menu(&self, mtm: MainThreadMarker) {
-        self.menu_items.take();
+        self.menu_model.take();
         self.menu_icons.take();
         let Some(bar) = self.menu.take() else {
             return;
@@ -1895,14 +1955,13 @@ fn relabel(surface: &Surface, labels: &MenuLabels) {
         });
         surface.chrome.standard_menu.replace(Some(menu));
     }
-    let items = surface.chrome.menu_items.borrow().clone();
-    if let Some(items) = items {
+    if let Some(model) = surface.chrome.menu_for_relabel() {
         let shown = {
             let own = surface.chrome.menu.borrow();
             app.mainMenu()
                 .is_some_and(|m| own.as_ref().is_some_and(|own| *own == m))
         };
-        let (bar, windows, loads) = menu_bar(surface, &items);
+        let (bar, windows, loads) = menu_bar(surface, &model);
         if shown {
             app.setMainMenu(Some(&bar));
             app.setWindowsMenu(windows.as_deref());
@@ -2024,6 +2083,7 @@ pub(crate) fn icon_image(icon: &crate::image::MenuIcon, side: Points) -> Retaine
 
 #[derive(Clone, Copy)]
 enum MenuDispatch<'a> {
+    Application(&'a ApplicationMenuTarget),
     Surface,
     Popup(&'a PopupMenuTarget),
 }
@@ -2069,7 +2129,7 @@ fn build_menu(
     let mtm = surface.mtm;
     let menu = NSMenu::initWithTitle(NSMenu::alloc(mtm), &NSString::from_str(title));
     let chosen_sel = match dispatch {
-        MenuDispatch::Surface => sel!(menuItemChosen:),
+        MenuDispatch::Surface | MenuDispatch::Application(_) => sel!(menuItemChosen:),
         MenuDispatch::Popup(_) => sel!(popupMenuItemChosen:),
     };
     let mut last_separator = true;
@@ -2106,8 +2166,19 @@ fn build_menu(
                 if action.shortcut.is_some() {
                     ns.setKeyEquivalentModifierMask(mask);
                 }
+                if let MenuDispatch::Application(target) = dispatch {
+                    // AppKit's target is weak. Tracking can outlive replacement,
+                    // a relabel, or the entire engine that installed this bar.
+                    // SAFETY: the target is an NSObject without a back-reference.
+                    unsafe { ns.setRepresentedObject(Some(target)) };
+                }
                 if selector == Some(chosen_sel) {
                     match dispatch {
+                        MenuDispatch::Application(target) => {
+                            // SAFETY: the target answers menuItemChosen: and is
+                            // retained by the item, even during menu tracking.
+                            unsafe { ns.setTarget(Some(target)) };
+                        }
                         MenuDispatch::Surface => {
                             let target = target(surface);
                             // SAFETY: the target answers `menuItemChosen:`; the
@@ -2211,8 +2282,12 @@ fn set_menu(surface: &Surface, items: Option<Arc<[MenuItem]>>) {
             ORIGINAL_SERVICES.with_borrow_mut(|s| *s = app.servicesMenu());
         }
     });
-    *surface.chrome.menu_items.borrow_mut() = Some(items.clone());
-    let (bar, windows, loads) = menu_bar(surface, &items);
+    let Some(control) = surface.event_control() else {
+        return;
+    };
+    let model = MenuModel::new(items, control);
+    surface.chrome.menu_model.replace(Some(model.clone()));
+    let (bar, windows, loads) = menu_bar(surface, &model);
     app.setMainMenu(Some(&bar));
     // AppKit lists the open windows at the end of the Window menu.
     app.setWindowsMenu(windows.as_deref());
@@ -2225,7 +2300,7 @@ fn set_menu(surface: &Surface, items: Option<Arc<[MenuItem]>>) {
 /// icons.
 fn menu_bar(
     surface: &Surface,
-    items: &[MenuItem],
+    model: &MenuModel,
 ) -> (
     Retained<NSMenu>,
     Option<Retained<NSMenu>>,
@@ -2233,7 +2308,7 @@ fn menu_bar(
 ) {
     // The app's menu, completed with the standard app, Edit and Window
     // menus the app left out.
-    let mut menus = nsh_core::desktop::menu_bar(items, true);
+    let mut menus = nsh_core::desktop::menu_bar(&model.items, true);
     surface.chrome.labels.borrow().title_menus(&mut menus);
     with_role_shortcuts(&mut menus);
     let items = &menus;
@@ -2263,7 +2338,7 @@ fn menu_bar(
             enabled,
             &sub_items,
             &mut loads,
-            MenuDispatch::Surface,
+            MenuDispatch::Application(&model.target),
         );
         if window_menu == Some(index) {
             windows_menu = ns.submenu();
@@ -2430,6 +2505,80 @@ pub(crate) fn window_changed(surface: &Surface) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the real per-generation target without opening an AppKit window.
+    #[cfg(feature = "js")]
+    #[test]
+    fn relabel_shares_the_target_and_reload_cannot_redirect_a_tracked_choice() {
+        use std::{sync::mpsc, time::Duration};
+
+        use nsh_core::{ApproxTextEngine, Command, MountBatch, MountItem};
+        use nsh_engine::{Bundle, Engine, EngineConfig, MountSink, Os};
+
+        struct Sink(mpsc::Sender<Option<Arc<[MenuItem]>>>);
+        impl MountSink for Sink {
+            fn submit(&self, batch: MountBatch) {
+                for item in batch.items {
+                    if let MountItem::Command {
+                        command: Command::Desktop(command),
+                        ..
+                    } = item
+                        && let DesktopCommand::SetMenu(items) = *command
+                    {
+                        self.0.send(items).unwrap();
+                    }
+                }
+            }
+        }
+
+        let timeout = Duration::from_secs(5);
+        let start = || {
+            let mut config = EngineConfig::new(Bundle::source(
+                r#"import { Menu } from "nsh/desktop";
+                Menu.setApplicationMenu([{ label: "Choose", onSelect() {
+                    Menu.setApplicationMenu(null);
+                } }]);"#
+                    .into(),
+            ));
+            config.environment.os = Os::MacOs;
+            let (tx, rx) = mpsc::channel();
+            let engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+            let items = rx.recv_timeout(timeout).unwrap().unwrap();
+            let model = MenuModel::new(items, engine.control());
+            (engine, rx, model)
+        };
+        let (first, old, model) = start();
+        let chrome = Chrome::default();
+        chrome.menu_model.replace(Some(model));
+        let rebuilt = chrome.menu_for_relabel().unwrap();
+        let tracked = rebuilt.target.clone();
+        drop(rebuilt);
+        let (second, new, replacement) = start();
+        let original = chrome.menu_model.replace(Some(replacement)).unwrap();
+        assert!(std::ptr::eq(&*original.target, &*tracked));
+        let [MenuItem::Action(action)] = &*original.items else {
+            panic!("expected one action")
+        };
+        let id = action.id;
+        drop(original);
+
+        tracked.ivars().choose(id as isize);
+        drop(tracked);
+        assert!(old.recv_timeout(timeout).unwrap().is_none());
+        // A stale choice sent after the last item goes must do nothing.
+        first.control().dispatch_event(
+            ROOT_ID,
+            EventKind::Menu,
+            EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]),
+        );
+        for engine in [&first, &second] {
+            let (tx, rx) = mpsc::channel();
+            engine.control().flush(move |_| tx.send(()).unwrap());
+            rx.recv_timeout(timeout).unwrap();
+        }
+        assert!(matches!(old.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        assert!(matches!(new.try_recv(), Err(mpsc::TryRecvError::Empty)));
+    }
 
     /// The first bar takes the bundle's language, and English bundles keep
     /// the default labels (#3770).

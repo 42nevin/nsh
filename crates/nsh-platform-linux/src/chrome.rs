@@ -25,7 +25,7 @@
 //!   press opens the window menu. A single click without dragging reaches
 //!   the app on release, so overlays can close.
 //! - **Menus** are `gio::Menu` models: separators split sections, each
-//!   item is an action of a group inserted on the window (`nsh.item-N`;
+//!   item is an action of a group inserted on the window (`nsh.item-G-N`;
 //!   checkable items are stateful boolean actions, so the menu shows the
 //!   check), disabled items disabled actions. Windows show no
 //!   menu bar: the app opens its menus where it wants (a menu button in
@@ -53,6 +53,7 @@ use nsh_core::{
     },
     geometry::{Edges, Points},
 };
+use nsh_engine::{EngineControl, MenuLease};
 
 use crate::surface::Surface;
 
@@ -87,6 +88,9 @@ pub(crate) struct Chrome {
     decoration_watch: RefCell<Option<crate::window::DecorationLayoutWatch>>,
     /// The application menu.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// Native rebuilds share one lease; action closures may outlive the bar.
+    menu_owner: RefCell<Option<(EngineControl, MenuLease)>>,
+    menu_generation: Cell<u64>,
     /// The app's context menu shown, and its items (`nsh test --target
     /// linux` chooses from it).
     #[cfg(feature = "dev")]
@@ -202,6 +206,19 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::Request(request) => crate::window::main_request(surface, request),
         DesktopCommand::SetMenu(menu) => {
+            let mut owner = None;
+            if let Some(items) = menu {
+                surface.control(|control| {
+                    owner = Some((control.clone(), control.retain_menu_callbacks(items)));
+                });
+            }
+            let previous = c.menu_owner.replace(owner);
+            c.menu_generation.set(
+                c.menu_generation
+                    .get()
+                    .checked_add(1)
+                    .expect("menu generation exhausted"),
+            );
             // Completed with the standard Edit menu and Quit item.
             *c.menu.borrow_mut() = menu.as_ref().map(|items| {
                 let mut bar = nsh_core::desktop::menu_bar(items, false);
@@ -211,6 +228,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             if let Some(window) = window(surface) {
                 install_menu(surface, &window);
             }
+            drop(previous);
         }
         DesktopCommand::PopupMenu { items, at } => {
             popup(surface, items, at.map(|p| (p.x.0, p.y.0)))
@@ -804,6 +822,8 @@ fn keysym_name(c: char) -> Option<String> {
 /// A menu model of `items`, their actions added to `group` (named in
 /// `prefix`).
 struct Builder<'a> {
+    owner: Option<(EngineControl, MenuLease)>,
+    generation: u64,
     surface: Weak<Surface>,
     group: &'a gio::SimpleActionGroup,
     prefix: &'a str,
@@ -875,9 +895,14 @@ impl Builder<'_> {
                     };
                     action.set_enabled(a.enabled);
                     let (weak, id, role) = (self.surface.clone(), a.id, a.role);
+                    let owner = self.owner.clone();
                     action.connect_activate(move |_, _| {
                         if let Some(surface) = weak.upgrade() {
-                            choose(&surface, id, role);
+                            if let Some((control, _)) = &owner {
+                                choose_owned(&surface, Some(control), id, role);
+                            } else {
+                                choose(&surface, id, role);
+                            }
                         }
                     });
                     self.group.add_action(&action);
@@ -911,8 +936,26 @@ impl Builder<'_> {
 
     fn name(&mut self, kind: &str) -> String {
         self.next += 1;
-        format!("{kind}-{}", self.next)
+        format!("{kind}-{}-{}", self.generation, self.next)
     }
+}
+
+/// Release the installed action group as well as the model on engine stop.
+pub(crate) fn remove_menu(surface: &Surface) {
+    let c = &surface.chrome;
+    if c.menu.take().is_none() {
+        return;
+    }
+    c.menu_shortcuts.take();
+    if let Some(window) = window(surface) {
+        window.insert_action_group("nsh", None::<&gio::ActionGroup>);
+    }
+    if let Some(bar) = c.bar.take()
+        && let Some(slot) = menu_bar_slot(surface)
+    {
+        slot.remove(&bar);
+    }
+    c.menu_owner.take();
 }
 
 /// Installs the application menu on `window`: its actions, shortcuts and
@@ -930,6 +973,8 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
     let mut builder = Builder {
         surface: Rc::downgrade(surface),
         group: &group,
+        owner: c.menu_owner.borrow().clone(),
+        generation: c.menu_generation.get(),
         prefix: "nsh",
         next: 0,
         shortcuts: Vec::new(),
@@ -970,7 +1015,7 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
 /// The actions run from the menu's own group, not by name from the key's
 /// widget: the group is on the surface's window (a standalone app's host
 /// window, which never shows), while the keys come from the window they
-/// go to, one of the app's own ([`crate::window`]), where `nsh.item-N`
+/// go to, one of the app's own ([`crate::window`]), where `nsh.item-G-N`
 /// names nothing.
 pub(crate) fn menu_shortcut(surface: &Surface, event: &gdk::Event) -> bool {
     let shortcuts = surface.chrome.menu_shortcuts.borrow().clone();
@@ -1102,6 +1147,8 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
     let mut builder = Builder {
         surface: Rc::downgrade(surface),
         group: &group,
+        owner: None,
+        generation: 0,
         prefix: "nshpopup",
         next: 0,
         shortcuts: Vec::new(),
@@ -1172,6 +1219,17 @@ fn popup(surface: &Rc<Surface>, items: &[MenuItem], at: Option<(f32, f32)>) {
 /// An item was chosen: the platform carries out its role, the app hears
 /// about the rest.
 pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
+    let mut control = None;
+    surface.control(|engine| control = Some(engine.clone()));
+    choose_owned(surface, control.as_ref(), id, role);
+}
+
+fn choose_owned(
+    surface: &Rc<Surface>,
+    control: Option<&EngineControl>,
+    id: u32,
+    role: Option<MenuRole>,
+) {
     match role {
         Some(MenuRole::Quit) if crate::app::request_quit(surface) => {}
         // A view embedded in another app closes its window, as before.
@@ -1227,9 +1285,11 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
         }
         _ => {}
     }
-    if id != 0 {
+    if id != 0
+        && let Some(control) = control
+    {
         crate::text_input::flush_in(crate::window::key_root(surface).upcast_ref());
-        surface.event(
+        control.dispatch_event(
             ROOT_ID,
             EventKind::Menu,
             EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),

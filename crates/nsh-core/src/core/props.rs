@@ -152,21 +152,40 @@ impl<M: TextEngine> Core<M> {
     /// Keeps the application menu and its labels where `MenuBar` reads them
     /// ([`crate::element::desktop::application_menu`]).
     pub(super) fn remember_app_menu(&mut self, desktop: &crate::desktop::DesktopCommand) {
-        use crate::desktop::DesktopCommand;
-        let change: Box<dyn FnOnce(&mut crate::element::menus::AppMenu)> = match desktop {
+        use crate::desktop::{DesktopCommand, MenuItem};
+        let _entered = self.components.runtime.enter();
+        let menu = || crate::element::menus::app_menu(&self.components.executor.menus);
+        match desktop {
             DesktopCommand::SetMenu(items) => {
-                let items = items.clone();
-                Box::new(move |m| m.items = items)
+                // Denial suppresses the platform command, not the drawn MenuBar.
+                // Only a published menu will be retired by a platform lease.
+                let mut unpublished = 0;
+                if let Some(items) = items
+                    && !self.access.allows_application()
+                {
+                    MenuItem::each_action(items, &mut |a| unpublished = unpublished.max(a.id));
+                }
+                let mut retired = 0;
+                menu().update(|m| {
+                    retired = std::mem::replace(&mut m.unpublished, unpublished);
+                    m.items = items.clone();
+                });
+                if retired != 0 {
+                    self.events.push(crate::element::JsEvent::Event(
+                        ROOT_ID,
+                        EventKind::Menu,
+                        EventPayload::Map(vec![(
+                            "retired",
+                            PayloadValue::Number(f64::from(retired)),
+                        )]),
+                    ));
+                }
             }
             DesktopCommand::SetMenuLabels(labels) => {
-                let labels = (**labels).clone();
-                Box::new(move |m| m.labels = labels)
+                menu().update(|m| m.labels = (**labels).clone())
             }
-            _ => return,
-        };
-        let _entered = self.components.runtime.enter();
-        let signal = crate::element::menus::app_menu(&self.components.executor.menus);
-        signal.update(change);
+            _ => {}
+        }
     }
 
     /// `icon` as the app may load it; one it may not is dropped.

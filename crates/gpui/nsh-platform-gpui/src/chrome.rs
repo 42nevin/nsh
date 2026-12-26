@@ -85,6 +85,7 @@ use nsh_core::{
     },
     geometry::{Edges as Insets, Points},
 };
+use nsh_engine::MenuLease;
 
 use crate::{
     CloseRequest,
@@ -218,6 +219,12 @@ pub(crate) struct Chrome {
     title: RefCell<String>,
     /// The application menu.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
+    menu_lease: RefCell<MenuLease>,
+    menu_generation: Cell<u64>,
+    /// The installed native menu stays callable while a replacement awaits
+    /// rendering. GPUI's archived Actions must not themselves own leases.
+    native_menu_lease: RefCell<MenuLease>,
+    native_menu_generation: Cell<u64>,
     /// The labels of the menus NSH builds, in the app's language
     /// (`SetMenuLabels`).
     labels: RefCell<MenuLabels>,
@@ -387,16 +394,34 @@ fn push(surface: &Surface, op: Op) {
 
 // --- Commands ---------------------------------------------------------------------------
 
+/// Invalidate archived native actions before a new app can reuse their IDs.
+pub(crate) fn remove_menu(surface: &Surface) {
+    let c = &surface.chrome;
+    c.menu.take();
+    c.entries.take();
+    c.menu_lease.take();
+    c.native_menu_lease.take();
+    c.menu_generation.set(
+        c.menu_generation
+            .get()
+            .checked_add(1)
+            .expect("menu generation exhausted"),
+    );
+    c.menu_changed.set(true);
+    menus::menu_changed(surface);
+}
+
 /// A desktop command for the main window (on the root).
 pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     let c = &surface.chrome;
-    // The embedding app owns its window: only context menus work there.
+    // The embedded view may draw a MenuBar but never owns host chrome.
     if !c.standalone.get()
         && !matches!(
             command,
             DesktopCommand::PopupMenu { .. }
                 | DesktopCommand::ClosePopupMenu
                 | DesktopCommand::SetMenuLabels(_)
+                | DesktopCommand::SetMenu(_)
         )
     {
         return;
@@ -413,11 +438,28 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         // app's to decide.
         DesktopCommand::Restart => {}
         DesktopCommand::SetMenu(menu) => {
+            let mut owner = MenuLease::default();
+            if let Some(items) = menu {
+                surface.control(|control| {
+                    owner = control.retain_menu_callbacks(items);
+                });
+            }
+            let previous = c.menu_lease.replace(owner);
+            if !c.standalone.get() {
+                return;
+            }
+            c.menu_generation.set(
+                c.menu_generation
+                    .get()
+                    .checked_add(1)
+                    .expect("menu generation exhausted"),
+            );
             *c.menu.borrow_mut() = menu.clone();
             c.menu_changed.set(true);
             menus::menu_changed(surface);
             refresh_native_menu_later(surface);
             surface.invalidate();
+            drop(previous);
         }
         DesktopCommand::SetMenuLabels(labels) => {
             c.labels.replace((**labels).clone());
@@ -512,7 +554,13 @@ pub(crate) fn press_close(surface: &Rc<Surface>, reason: CloseReason) {
 
 /// An item was chosen: the platform carries out its role, the app hears
 /// about the rest.
+fn choose_application(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
+    let _lease = surface.chrome.menu_lease.borrow().clone();
+    choose(surface, id, role);
+}
+
 fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
+    let generation = surface.generation();
     match role {
         Some(MenuRole::Quit) => request_quit(surface),
         Some(MenuRole::Close) => match crate::window::entered(surface) {
@@ -529,7 +577,7 @@ fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
         // GPUI has no about panel.
         Some(_) | None => {}
     }
-    if id != 0 {
+    if id != 0 && generation == surface.generation() {
         surface.event(
             ROOT_ID,
             EventKind::Menu,
@@ -746,7 +794,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             return false;
         }
         if !event.repeat {
-            choose(surface, id, role);
+            choose_application(surface, id, role);
         }
         return true;
     }
@@ -1558,6 +1606,7 @@ fn resize_edges() -> Vec<AnyElement> {
 struct MenuCommand {
     /// The surface ([`Surface::by_key`]).
     surface: u64,
+    generation: u64,
     /// The item, in [`Chrome::entries`].
     index: usize,
 }
@@ -1568,6 +1617,7 @@ struct MenuCommand {
 pub(crate) fn native_menu_action(surface: &Surface, index: usize) -> Box<dyn gpui::Action> {
     Box::new(MenuCommand {
         surface: surface.key(),
+        generation: surface.chrome.native_menu_generation.get(),
         index,
     })
 }
@@ -1680,6 +1730,7 @@ fn gpui_keystroke(s: &Shortcut) -> String {
 /// so these show no icons, unlike the rows [`menus`] draws.
 fn native_items(
     surface: u64,
+    generation: u64,
     items: &[MenuItem],
     entries: &mut Vec<(u32, Option<MenuRole>)>,
     bindings: &mut Vec<gpui::KeyBinding>,
@@ -1692,6 +1743,7 @@ fn native_items(
             MenuItem::Action(a) => {
                 let action = MenuCommand {
                     surface,
+                    generation,
                     index: entries.len(),
                 };
                 entries.push((a.id, a.role));
@@ -1725,7 +1777,7 @@ fn native_items(
                 ..
             } => gpui::MenuItem::submenu(gpui::Menu {
                 name: label.clone().into(),
-                items: native_items(surface, items, entries, bindings, cx),
+                items: native_items(surface, generation, items, entries, bindings, cx),
                 disabled: !enabled,
             }),
         })
@@ -1759,8 +1811,12 @@ fn set_native_menus(surface: &Surface, cx: &mut App) {
     if !LISTENING.with(|l| l.replace(true)) {
         cx.on_action(|command: &MenuCommand, cx| {
             if let Some(surface) = Surface::by_key(command.surface) {
+                if command.generation != surface.chrome.native_menu_generation.get() {
+                    return;
+                }
                 let entry = surface.chrome.entries.borrow().get(command.index).copied();
                 if let Some((id, role)) = entry {
+                    let _lease = surface.chrome.native_menu_lease.borrow().clone();
                     choose(&surface, id, role);
                 }
             }
@@ -1768,6 +1824,8 @@ fn set_native_menus(surface: &Surface, cx: &mut App) {
         });
     }
     let c = &surface.chrome;
+    let generation = c.menu_generation.get();
+    let owner = c.menu_lease.borrow().clone();
     let items = c
         .menu
         .borrow()
@@ -1787,16 +1845,25 @@ fn set_native_menus(surface: &Surface, cx: &mut App) {
                 ..
             } => Some(gpui::Menu {
                 name: label.clone().into(),
-                items: native_items(surface.key(), items, &mut entries, &mut bindings, cx),
+                items: native_items(
+                    surface.key(),
+                    generation,
+                    items,
+                    &mut entries,
+                    &mut bindings,
+                    cx,
+                ),
                 disabled: !enabled,
             }),
             _ => None,
         })
         .collect();
-    *c.entries.borrow_mut() = entries;
     cx.clear_key_bindings();
     cx.bind_keys(bindings);
     cx.set_menus(menus);
+    *c.entries.borrow_mut() = entries;
+    c.native_menu_generation.set(generation);
+    *c.native_menu_lease.borrow_mut() = owner;
 }
 
 // --- Colors -----------------------------------------------------------------------------

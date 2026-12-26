@@ -898,6 +898,68 @@ mod imp {
             self.host.stop(reason);
         }
     }
+
+    #[test]
+    fn denied_application_menus_release_superseded_callbacks() {
+        use nsh_core::{ApproxTextEngine, Command, MountBatch, MountItem, desktop::DesktopCommand};
+
+        use crate::{EngineConfig, LocalEngine, Os};
+
+        struct Sink;
+        impl MountSink for Sink {
+            fn submit(&self, batch: MountBatch) {
+                for item in batch.items {
+                    if let MountItem::Command {
+                        command: Command::Desktop(command),
+                        ..
+                    } = item
+                    {
+                        assert!(!matches!(*command, DesktopCommand::SetMenu(_)));
+                    }
+                }
+            }
+        }
+
+        let bundle = Bundle::source(
+            r#"
+            import { Menu } from "nsh/desktop";
+            globalThis.refs = [];
+            for (let i = 0; i < 32; ++i) {
+                const marker = {};
+                const onSelect = () => marker;
+                marker.callback = onSelect;
+                refs.push(new WeakRef(marker));
+                Menu.setApplicationMenu([{label: "Choose", onSelect}]);
+            }
+            globalThis.clearMenu = () => Menu.setApplicationMenu(null);
+        "#
+            .into(),
+        )
+        .with_capabilities_json(Some(r#"{"application":false}"#))
+        .unwrap();
+        let mut config = EngineConfig::new(bundle);
+        config.environment.os = Os::Linux;
+        let mut engine = LocalEngine::start(config, ApproxTextEngine, Sink).unwrap();
+        engine.pump();
+        let script = engine.driver.script.as_ref().unwrap();
+        script.collect_garbage();
+        let only_current = script.host.eval_script(
+            "replaced",
+            "refs.length === 32 && refs.every((ref, i) => (ref.deref() !== undefined) === (i === 31))",
+        ).unwrap();
+        assert!(only_current, "only the current drawn menu should remain");
+        script.host.eval_script("clear", "clearMenu()").unwrap();
+        engine.pump();
+        let script = engine.driver.script.as_ref().unwrap();
+        script.collect_garbage();
+        assert!(
+            script
+                .host
+                .eval_script("cleared", "refs.every(ref => ref.deref() === undefined)")
+                .unwrap(),
+            "clear must release the last callback before teardown"
+        );
+    }
 }
 
 #[cfg(not(feature = "js-core"))]

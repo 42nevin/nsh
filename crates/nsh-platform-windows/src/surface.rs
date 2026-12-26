@@ -1218,6 +1218,7 @@ impl Surface {
             *self.shader_device.borrow_mut() = ShaderDevice::Unopened;
         }
         crate::quit_request::stopped(self);
+        crate::chrome::remove_menu(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();

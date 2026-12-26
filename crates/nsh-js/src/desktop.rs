@@ -3,14 +3,14 @@
 //! accessor), the windows (`crate::window`) and `Menu`, `Tray` and
 //! `GlobalShortcut`, whose items call the app's functions: the menus are decoded natively
 //! into [`MenuItem`]s with an id per item, the functions kept by id, and
-//! the platform's [`EventKind::Menu`] calls the chosen item's. Replacing
-//! the application menu keeps its previous functions for one replacement
-//! so queued clicks can still resolve their original items. UIKit may
+//! the platform's [`EventKind::Menu`] calls the chosen item's. Application
+//! menus retain callbacks until their last native owner retires. UIKit may
 //! present a header menu across any number of replacements, so its
 //! actions and queued selections keep that specific binding alive.
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ffi::{CStr, c_int},
     ptr,
     sync::{Arc, Weak, mpsc},
@@ -96,10 +96,8 @@ impl HeaderBinding {
 
 /// The menus' part of a context's state.
 pub(crate) struct Menus {
-    /// The application menu's functions (id, owned function).
-    app: RefCell<Vec<(u32, JsValue)>>,
-    /// The previous application menu's functions, for queued clicks.
-    retired: RefCell<Vec<(u32, JsValue)>>,
+    /// One entry per native generation, keyed by its highest callback ID.
+    app: RefCell<BTreeMap<u32, Functions>>,
     /// The last context menu's functions.
     popup: RefCell<Vec<(u32, JsValue)>>,
     /// iOS header bar button functions, by screen node id and side, and a
@@ -133,7 +131,6 @@ impl Default for Menus {
     fn default() -> Self {
         Menus {
             app: RefCell::default(),
-            retired: RefCell::default(),
             popup: RefCell::default(),
             header: RefCell::default(),
             dock: RefCell::default(),
@@ -210,11 +207,9 @@ impl Menus {
         }
         // SAFETY: owned; no JS runs from here on.
         unsafe { qjs::JS_FreeValue(raw, self.closed.replace(UNDEFINED)) };
-        for (_, f) in self
-            .app
-            .get_mut()
-            .drain(..)
-            .chain(self.retired.get_mut().drain(..))
+        for (_, f) in std::mem::take(self.app.get_mut())
+            .into_values()
+            .flatten()
             .chain(self.popup.get_mut().drain(..))
             .chain(self.dock.get_mut().drain(..))
             .chain(self.dock_retired.get_mut().drain(..))
@@ -529,12 +524,6 @@ fn keep_retiring(
     }
 }
 
-/// Keeps one replaced application menu alive for clicks already queued.
-fn keep_app(cx: *mut JsContext, functions: Vec<(u32, JsValue)>) {
-    let m = menus(cx);
-    keep_retiring(cx, &m.app, &m.retired, functions);
-}
-
 /// Keeps one replaced tray alive for clicks already queued: an app that
 /// sets its tray in an `effect` replaces it while a click on its menu is on
 /// its way to the engine (#4667).
@@ -585,14 +574,23 @@ unsafe extern "C" fn set_application_menu(
     }
     let list = arg(argc, argv, 0);
     let result = if nullish(list) {
-        keep_app(cx, Vec::new());
         send(cx, DesktopCommand::SetMenu(None))
     } else {
         match decode(cx, list) {
             Ok((items, functions)) => {
-                keep_app(cx, functions);
                 let items = MenuItem::with_inline_expanded(&items).into();
-                listen(cx).and_then(|()| send(cx, DesktopCommand::SetMenu(Some(items))))
+                let result =
+                    listen(cx).and_then(|()| send(cx, DesktopCommand::SetMenu(Some(items))));
+                if result.is_ok() {
+                    if let Some(&(generation, _)) = functions.last() {
+                        menus(cx).app.borrow_mut().insert(generation, functions);
+                    }
+                } else {
+                    for (_, function) in functions {
+                        free(cx, function);
+                    }
+                }
+                result
             }
             Err(e) => Err(e),
         }
@@ -714,6 +712,21 @@ unsafe extern "C" fn on_menu(
     argv: *mut JsValue,
 ) -> JsValue {
     let e = arg(argc, argv, 0);
+    let retired = get(cx, e, c"retired");
+    if !nullish(retired) {
+        let mut generation = 0f64;
+        // SAFETY: A live numeric payload from the engine's menu lease.
+        unsafe { qjs::JS_ToFloat64(cx, &mut generation, retired) };
+        free(cx, retired);
+        let functions = menus(cx).app.borrow_mut().remove(&(generation as u32));
+        if let Some(functions) = functions {
+            for (_, function) in functions {
+                free(cx, function);
+            }
+        }
+        return UNDEFINED;
+    }
+    free(cx, retired);
     let v = get(cx, e, c"id");
     let mut id = 0f64;
     // SAFETY: `ToNumber` of a live value.
@@ -748,48 +761,39 @@ unsafe extern "C" fn on_menu(
         return UNDEFINED;
     }
     let m = menus(cx);
-    let f = [
-        &m.app,
-        &m.retired,
-        &m.popup,
-        &m.dock,
-        &m.dock_retired,
-        &m.tray,
-        &m.tray_retired,
-    ]
-    .into_iter()
-    .find_map(|slot| {
-        slot.borrow()
+    let find = |functions: &Functions| {
+        functions
             .iter()
             .find(|(i, _)| *i == id)
-            // SAFETY: a dup for the call.
+            // SAFETY: a dup for the call, after all slot borrows end.
             .map(|&(_, f)| unsafe { qjs::JS_DupValue(cx, f) })
-    })
-    .or_else(|| {
-        m.header
-            .borrow()
-            .values()
-            .flatten()
-            .filter(|b| b.live())
-            .find_map(|binding| {
-                binding
-                    .functions
-                    .iter()
-                    .find(|(i, _)| *i == id)
-                    .map(|&(_, f)| {
-                        // SAFETY: a dup for the call.
-                        unsafe { qjs::JS_DupValue(cx, f) }
-                    })
-            })
-    })
-    .or_else(|| {
-        m.globals
-            .borrow()
-            .iter()
-            .find(|g| g.id == id)
-            // SAFETY: a dup for the call.
-            .map(|g| unsafe { qjs::JS_DupValue(cx, g.on_press) })
-    });
+    };
+    let f = m
+        .app
+        .borrow()
+        .values()
+        .find_map(find)
+        .or_else(|| {
+            [&m.popup, &m.dock, &m.dock_retired, &m.tray, &m.tray_retired]
+                .into_iter()
+                .find_map(|slot| find(&slot.borrow()))
+        })
+        .or_else(|| {
+            m.header
+                .borrow()
+                .values()
+                .flatten()
+                .filter(|b| b.live())
+                .find_map(|binding| find(&binding.functions))
+        })
+        .or_else(|| {
+            m.globals
+                .borrow()
+                .iter()
+                .find(|g| g.id == id)
+                // SAFETY: a dup for the call.
+                .map(|g| unsafe { qjs::JS_DupValue(cx, g.on_press) })
+        });
     let Some(f) = f else { return UNDEFINED };
     // The tray's click gets `{ bounds }`: the icon's frame, `null` where
     // the platform does not report one.
@@ -1974,7 +1978,12 @@ export interface GlobalShortcutModule {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{desktop::MenuRole, element::JsValue as _};
+    use nsh_core::{
+        Command, EventKind, EventPayload, Op, PayloadValue, ROOT_ID,
+        desktop::{DesktopCommand, MenuItem, MenuRole},
+        element::JsValue as _,
+        platform::{Environment, Os},
+    };
 
     /// `MenuRole`'s declaration (written here, with the docs of each role)
     /// names the roles the Rust type reads.
@@ -2109,74 +2118,189 @@ mod tests {
         drop(second);
     }
 
-    #[test]
-    fn a_click_queued_before_the_menu_was_replaced_still_runs() {
-        use std::{cell::Cell, ffi::c_int};
-
-        use super::{UNDEFINED, keep_app, on_menu, reactive};
-
-        thread_local! {
-            static CALLS: Cell<u32> = const { Cell::new(0) };
-        }
-        unsafe extern "C" fn record(
-            _cx: *mut super::qjs::JSContext,
-            _this: super::JsValue,
-            _argc: c_int,
-            _argv: *mut super::JsValue,
-        ) -> super::JsValue {
-            CALLS.with(|c| c.set(c.get() + 1));
-            UNDEFINED
-        }
-
+    // Callback counts cannot detect an implementation that leaks every old
+    // function. Weak references observe the captured resources themselves.
+    fn callback_resources(count: usize) -> (crate::Host, Vec<u32>) {
         let host = crate::Host::new().unwrap();
-        host.with_raw(|cx| {
-            CALLS.with(|c| c.set(0));
-            let event = |id: u32| {
-                // SAFETY: `cx` is the host's live context.
-                let e = unsafe { super::qjs::JS_NewObject(cx) };
-                // SAFETY: `e` is this block's live object, in `cx`.
-                unsafe {
-                    super::qjs::JS_SetPropertyStr(
-                        cx,
-                        e,
-                        c"id".as_ptr(),
-                        super::qjs::JS_NewFloat64(f64::from(id)),
-                    )
-                };
-                e
-            };
-            // SAFETY: `e` is a live object owned here; its result and
-            // `e` are freed once read.
-            let on = |id: u32| unsafe {
-                let mut e = event(id);
-                let r = on_menu(cx, UNDEFINED, 1, &mut e);
-                super::qjs::JS_FreeValue(cx, r);
-                super::qjs::JS_FreeValue(cx, e);
-            };
-            let function = || reactive::new_function(cx, c"f", record, 0);
-            let calls = || CALLS.with(|c| c.get());
-
-            // A preceding click replaced the menu while item 7's click
-            // was queued against the old menu.
-            keep_app(cx, vec![(7, function())]);
-            keep_app(cx, vec![(9, function())]);
-            on(7);
-            assert_eq!(calls(), 1, "the click's item still resolves");
-            on(9);
-            assert_eq!(calls(), 2);
-            // One replacement later, the first menu's functions retire.
-            keep_app(cx, vec![(11, function())]);
-            on(7);
-            assert_eq!(calls(), 2, "a freed function cannot run");
-            on(11);
-            assert_eq!(calls(), 3);
-            // Clearing the menu retains the previous generation too.
-            keep_app(cx, Vec::new());
-            on(11);
-            assert_eq!(calls(), 4, "a click of the previous menu still runs");
-            on(9);
-            assert_eq!(calls(), 4);
+        host.set_environment(&Environment {
+            os: Os::MacOs,
+            ..Default::default()
         });
+        host.eval_source(
+            r#"
+            import { Menu } from "nsh/desktop";
+            globalThis.refs = [];
+            globalThis.calls = [];
+            globalThis.installCallback = () => {
+                const marker = {};
+                const index = refs.length;
+                const callback = () => { calls.push(index); return marker; };
+                marker.callback = callback;
+                refs.push(new WeakRef(marker));
+                Menu.setApplicationMenu([{ label: "Actions", submenu: [
+                    { label: "First", onSelect: () => marker },
+                    { label: "Group", inline: true, submenu: [
+                        { label: "Choose", onSelect: callback },
+                    ] },
+                ] }]);
+            };
+            globalThis.clearMenu = () => Menu.setApplicationMenu(null);
+        "#,
+        )
+        .unwrap();
+        host.eval_script(
+            "install-menus",
+            &format!("for (let i = 0; i < {count}; i++) installCallback();"),
+        )
+        .unwrap();
+        let ids = host
+            .take_ops()
+            .ops
+            .into_iter()
+            .filter_map(|op| {
+                let Op::Command {
+                    command: Command::Desktop(command),
+                    ..
+                } = op
+                else {
+                    return None;
+                };
+                let DesktopCommand::SetMenu(Some(items)) = *command else {
+                    return None;
+                };
+                let mut last = 0;
+                MenuItem::each_action(&items, &mut |action| last = last.max(action.id));
+                Some(last)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(ids.len(), count);
+        (host, ids)
+    }
+
+    fn retire(host: &crate::Host, id: u32) {
+        host.dispatch_event(
+            ROOT_ID,
+            EventKind::Menu,
+            &EventPayload::Map(vec![("retired", PayloadValue::Number(id as f64))]),
+        );
+    }
+
+    #[test]
+    fn application_callback_resources_follow_independent_native_lifetimes() {
+        let (host, ids) = callback_resources(3);
+        host.collect_garbage();
+        let all_owned = host
+            .eval_script("all-owned", "refs.every(ref => ref.deref() !== undefined)")
+            .unwrap();
+        retire(&host, ids[1]);
+        host.collect_garbage();
+        let only_middle_released = host.eval_script("middle-released",
+            "refs[0].deref() !== undefined && refs[1].deref() === undefined && refs[2].deref() !== undefined").unwrap();
+        retire(&host, ids[2]);
+        retire(&host, ids[0]);
+        host.collect_garbage();
+        let all_released = host
+            .eval_script(
+                "all-released",
+                "refs.every(ref => ref.deref() === undefined)",
+            )
+            .unwrap();
+        drop(host);
+        assert!(
+            all_owned,
+            "in-flight native menus retain their captured JS resources"
+        );
+        assert!(
+            only_middle_released,
+            "one retired menu cannot release another live menu"
+        );
+        assert!(
+            all_released,
+            "retired functions and their captured cycles are collectible"
+        );
+    }
+
+    #[test]
+    fn repeated_and_cleared_menus_leave_no_historical_callback_resources() {
+        let (host, ids) = callback_resources(64);
+        host.eval_script("clear-menu", "clearMenu()").unwrap();
+        host.collect_garbage();
+        let pending_owned = host
+            .eval_script(
+                "clear-pending",
+                "refs.every(ref => ref.deref() !== undefined)",
+            )
+            .unwrap();
+        for id in ids {
+            retire(&host, id);
+        }
+        host.collect_garbage();
+        let released = host
+            .eval_script(
+                "clear-retired",
+                "refs.every(ref => ref.deref() === undefined)",
+            )
+            .unwrap();
+        drop(host);
+        assert!(
+            pending_owned,
+            "clearing waits for native ownership, not the JS call"
+        );
+        assert!(
+            released,
+            "completed updates do not accumulate historical callback resources"
+        );
+    }
+
+    #[test]
+    fn rejected_menu_releases_already_decoded_callbacks() {
+        let (host, _) = callback_resources(1);
+        host.eval_source(
+            r#"
+            import { Menu } from "nsh/desktop";
+            function replace() {
+                const marker = {};
+                globalThis.rejected = new WeakRef(marker);
+                try {
+                    Menu.setApplicationMenu([
+                        { label: "First", onSelect: () => marker },
+                        { label: "Invalid", shortcut: "mod++" },
+                    ]);
+                } catch { return; }
+                throw Error("accepted invalid shortcut");
+            }
+            replace();
+        "#,
+        )
+        .unwrap();
+        host.collect_garbage();
+        assert!(
+            host.eval_script(
+                "rejected",
+                "rejected.deref() === undefined && refs[0].deref() !== undefined"
+            )
+            .unwrap()
+        );
+    }
+
+    #[test]
+    fn queued_choices_run_until_their_generation_retires() {
+        let (host, ids) = callback_resources(3);
+        let choose = |id: u32| {
+            host.dispatch_event(
+                ROOT_ID,
+                EventKind::Menu,
+                &EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
+            )
+        };
+        choose(ids[0]);
+        retire(&host, ids[0]);
+        choose(ids[0]);
+        choose(ids[2]);
+        assert!(
+            host.eval_script("choices", "calls.join(',') === '0,2'")
+                .unwrap()
+        );
     }
 
     /// An app setting its tray in an `effect` replaces it while a click on

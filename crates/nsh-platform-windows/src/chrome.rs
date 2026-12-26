@@ -140,6 +140,7 @@ struct Entry {
 struct Bar {
     hwnd: HWND,
     menu: HMENU,
+    lease: nsh_engine::MenuLease,
     /// What its items do, by command id - 1.
     entries: Vec<Entry>,
     icons: MenuIcons,
@@ -203,6 +204,7 @@ pub(crate) struct Chrome {
     pub(crate) labels: RefCell<MenuLabels>,
     /// The application menu as the app set it.
     app_menu: RefCell<Option<Arc<[MenuItem]>>>,
+    menu_lease: RefCell<nsh_engine::MenuLease>,
     /// The application menu shown: the app's, completed with the standard
     /// menus ([`nsh_core::desktop::menu_bar`]), titled in the current labels.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
@@ -474,14 +476,21 @@ pub(crate) fn frame_changed(surface: &Surface, hwnd: HWND) {
 /// A desktop command on the main window (on the root).
 pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
     let hwnd = surface.hwnd();
+    // Even a discarded generation for a window already gone must retire.
+    let mut lease = nsh_engine::MenuLease::default();
+    if let DesktopCommand::SetMenu(Some(items)) = command {
+        surface.control(|control| lease = control.retain_menu_callbacks(items));
+    }
     if hwnd.is_invalid() {
         return;
     }
-    // The embedding app owns its window and the shell's integration: only
-    // context menus, and the labels of the menus the view makes, work
-    // there.
+    // The child may draw a MenuBar but never owns host chrome.
     if !top_level(hwnd) {
         match command {
+            DesktopCommand::SetMenu(_) => {
+                surface.chrome.menu_lease.replace(lease);
+                return;
+            }
             DesktopCommand::PopupMenu { .. }
             | DesktopCommand::ClosePopupMenu
             | DesktopCommand::SetMenuLabels(_) => {}
@@ -557,6 +566,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             }
         }
         DesktopCommand::SetMenu(menu) => {
+            c.menu_lease.replace(lease);
             *c.app_menu.borrow_mut() = menu.clone();
             complete_menu(surface);
             show_menu_bar(surface);
@@ -2827,6 +2837,16 @@ fn show_menu_bar(surface: &Surface) {
     }
 }
 
+/// Detach each window's bar before another app can reuse its command IDs.
+pub(crate) fn remove_menu(surface: &Surface) {
+    let c = &surface.chrome;
+    if c.app_menu.take().is_some() {
+        c.menu.take();
+        show_menu_bar(surface);
+    }
+    c.menu_lease.take();
+}
+
 /// Makes the application menu shown from the app's: completed with the
 /// standard Edit menu and Exit item in the current labels.
 fn complete_menu(surface: &Surface) {
@@ -2844,6 +2864,7 @@ fn complete_menu(surface: &Surface) {
 fn update_bar(surface: &Surface, hwnd: HWND) {
     let c = &surface.chrome;
     let shown = c.menu.borrow().clone().filter(|_| shows_bar(surface, hwnd));
+    let lease = c.menu_lease.borrow().clone();
     // Taken out before the window hears of the change: the messages that
     // `SetMenu` and `DrawMenuBar` send read the bars.
     let mut old = take_bar(surface, hwnd);
@@ -2888,6 +2909,7 @@ fn update_bar(surface: &Surface, hwnd: HWND) {
         c.bars.borrow_mut().push(Bar {
             hwnd,
             menu,
+            lease,
             entries,
             icons: MenuIcons {
                 loads,
@@ -2938,8 +2960,12 @@ pub(crate) fn menu_command(surface: &Rc<Surface>, hwnd: HWND, command: u16) {
         .borrow()
         .iter()
         .find(|b| b.hwnd == hwnd)
-        .and_then(|b| b.entries.get((command as usize).wrapping_sub(1)).copied());
-    if let Some(entry) = entry {
+        .and_then(|b| {
+            b.entries
+                .get((command as usize).wrapping_sub(1))
+                .map(|entry| (*entry, b.lease.clone()))
+        });
+    if let Some((entry, _lease)) = entry {
         choose(surface, hwnd, entry.id, entry.role, None);
     }
 }
@@ -3236,6 +3262,7 @@ pub(crate) fn shortcut(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             {
                 return false;
             }
+            let _lease = surface.chrome.menu_lease.borrow().clone();
             choose(surface, hwnd, id, role, None);
             true
         }
@@ -3883,6 +3910,7 @@ mod tests {
         surface.chrome.bars.borrow_mut().push(Bar {
             hwnd: surface.hwnd(),
             menu: HMENU::default(),
+            lease: Default::default(),
             entries: vec![entry],
             icons: MenuIcons::default(),
         });

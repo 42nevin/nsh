@@ -50,6 +50,7 @@ mod login_item;
 mod logs;
 mod media_session;
 mod menu_hold;
+mod menu_lifetime;
 mod native;
 mod net;
 mod notifications;

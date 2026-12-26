@@ -227,6 +227,7 @@ pub struct AppView {
     test: Option<agent::TestSession>,
     surface: Surface,
     tree: Mounter,
+    menu_lease: nsh_engine::MenuLease,
     area: Rect,
     focused: bool,
     clipboard: Arc<dyn nsh_core::clipboard::ClipboardBackend>,
@@ -327,6 +328,7 @@ impl AppView {
             test: None,
             surface,
             tree,
+            menu_lease: Default::default(),
             area: Rect::default(),
             focused: true,
             clipboard,
@@ -1371,6 +1373,23 @@ impl AppView {
                 },
             )
         });
+        if let Some(engine) = &self.surface.engine {
+            // A batch can replace the menu more than once. Retire even
+            // intermediate generations that never reach the terminal.
+            for item in &batch.items {
+                if let nsh_core::MountItem::Command {
+                    command: nsh_core::Command::Desktop(command),
+                    ..
+                } = item
+                    && let nsh_core::desktop::DesktopCommand::SetMenu(items) = &**command
+                {
+                    self.menu_lease = items
+                        .as_deref()
+                        .map(|items| engine.control().retain_menu_callbacks(items))
+                        .unwrap_or_default();
+                }
+            }
+        }
         self.tree.apply(batch);
         if std::mem::take(&mut self.tree.status_line_dirty) {
             let bottom = self.status_line_inset();
@@ -2140,6 +2159,7 @@ impl AppView {
         );
         self.selection.clear();
         self.pointer = Pointer::default();
+        self.menu_lease = Default::default();
         self.surface.stop();
         self.tree.images.stop();
         self.tree.clear();

@@ -26,6 +26,7 @@ mod host_profile;
 mod local_storage;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
+mod menu;
 #[cfg(feature = "net")]
 pub mod net;
 pub mod perf;
@@ -71,6 +72,7 @@ pub use host_profile::HOST_PARTS;
 #[cfg(feature = "js-core")]
 pub use host_profile::host_profile;
 pub use local_storage::local_storage_prefix;
+pub use menu::MenuLease;
 use nsh_core::{
     ApplyError, Core, EdgeInsets, EventKind, EventPayload, ListBind, MountBatch, NodeId, Op,
     PayloadValue, TextEngine,
@@ -2243,6 +2245,8 @@ const MAX_ADVANCE_ROUNDS: usize = 100_000;
 const MAX_FLUSH_ROUNDS: usize = 64;
 
 enum Message {
+    /// Last native owner dropped after sending any queued choices.
+    MenuRetired(u32),
     TrayMenu(u32, Box<dyn FnOnce() + Send>),
     Event(NodeId, EventKind, EventPayload, Option<Arc<MenuLifetime>>),
     Scroll(NodeId, Point<Points>, u32),
@@ -6919,6 +6923,20 @@ fn handle<M: TextEngine>(
     let ui_scale = state.core.ui_scale();
     to_app_points(&mut message, ui_scale, &mut state.screen);
     match message {
+        Message::MenuRetired(generation) => {
+            // This is VM ownership bookkeeping, not an input event for Rust
+            // components. The same channel orders it after earlier choices.
+            if let Some(script) = script {
+                script.dispatch_event(
+                    nsh_core::ROOT_ID,
+                    EventKind::Menu,
+                    &EventPayload::Map(vec![(
+                        "retired",
+                        PayloadValue::Number(f64::from(generation)),
+                    )]),
+                );
+            }
+        }
         Message::TrayMenu(id, ready) => {
             let payload = EventPayload::Map(vec![("id", PayloadValue::Number(f64::from(id)))]);
             let event = Message::Event(nsh_core::ROOT_ID, EventKind::Menu, payload, None);

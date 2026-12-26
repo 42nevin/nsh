@@ -69,6 +69,8 @@ pub(crate) struct ViewMenus {
 /// menus NSH adds: what [`super::desktop::application_menu`] reads.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct AppMenu {
+    /// Highest callback ID when only the core's drawn MenuBar owns this menu.
+    pub(crate) unpublished: u32,
     pub(crate) items: Option<std::sync::Arc<[crate::desktop::MenuItem]>>,
     pub(crate) labels: crate::desktop::MenuLabels,
 }

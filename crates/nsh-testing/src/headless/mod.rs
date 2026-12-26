@@ -434,6 +434,7 @@ pub struct Headless {
     /// The selection of the selectable view the mouse last pressed in.
     selection: Option<selection::AreaSelection>,
     screen: Screen,
+    menu_lease: nsh_engine::MenuLease,
     animator: Animator,
     dialogs: Dialogs,
     /// Who answers the picks.
@@ -741,6 +742,7 @@ impl Headless {
             epoch: clock.now(),
             selection: None,
             screen,
+            menu_lease: Default::default(),
             animator: Animator::new(clock.clone()),
             dialogs: Dialogs::Default,
             picks: Picks::Default,
@@ -1586,6 +1588,18 @@ impl Headless {
         });
         for item in &batch.items {
             self.animator.apply(item);
+            if let MountItem::Command {
+                command: Command::Desktop(command),
+                ..
+            } = item
+                && let nsh_core::desktop::DesktopCommand::SetMenu(items) = &**command
+            {
+                // Follow every replacement, not just the final shortcuts in Screen.
+                self.menu_lease = items
+                    .as_deref()
+                    .map(|items| self.engine.control().retain_menu_callbacks(items))
+                    .unwrap_or_default();
+            }
         }
         self.animator.show(&mut self.screen);
         for item in &batch.items {

@@ -729,6 +729,7 @@ impl Surface {
         crate::global_shortcut::clear(self);
         crate::tray::clear(self);
         crate::quit_request::stopped(self);
+        crate::chrome::remove_menu(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
