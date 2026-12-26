@@ -24,7 +24,9 @@ use nsh_core::{
     platform::Os,
 };
 use objc2::{ProtocolType, msg_send};
-use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSTextInputClient, NSView, NSWindow};
+use objc2_app_kit::{
+    NSEvent, NSEventModifierFlags, NSEventType, NSTextInputClient, NSView, NSWindow,
+};
 use objc2_foundation::NSObjectProtocol;
 
 use crate::surface::Surface;
@@ -347,6 +349,19 @@ fn editing(surface: &Surface, window: &NSWindow) -> Option<bool> {
     Some(!crate::view::is_ours(view))
 }
 
+/// Returns the shortcut that `nsh/keymap` sees for a key-down or key-up
+/// event, or `None` for other events and unsupported keys.
+///
+/// Call on AppKit's event-dispatch thread: shifted characters may need the
+/// active keyboard layout. This neither consumes the event nor filters
+/// [reserved shortcuts](Keystroke::reserved).
+pub fn keystroke_for_event(event: &NSEvent) -> Option<Keystroke> {
+    if !matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp) {
+        return None;
+    }
+    keystroke(event)
+}
+
 /// The keystroke of `event`, by its key on the US layout: the shortcut
 /// vocabulary [`crate::keyboard`] matches capture rules with too.
 pub(crate) fn keystroke(event: &NSEvent) -> Option<Keystroke> {
@@ -461,12 +476,16 @@ pub(crate) fn function_key_code(n: u8) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
+    use nsh_core::{keymap::Keystroke, platform::Os};
+    use objc2::rc::Retained;
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_foundation::{NSPoint, NSString};
 
     /// An Edit menu command runs the bindings of the key an app writes for
     /// it (`mod+c` for Copy, #4177).
     #[test]
     fn a_menu_command_is_the_key_its_bindings_name() {
-        use nsh_core::{desktop::MenuRole, keymap::Keystroke, platform::Os};
+        use nsh_core::desktop::MenuRole;
         for (role, keys) in [
             (MenuRole::Copy, "mod+c"),
             (MenuRole::Cut, "mod+x"),
@@ -478,6 +497,64 @@ mod tests {
         }
         assert_eq!(super::menu_keystroke(MenuRole::About), None);
     }
+
+    fn event(
+        kind: NSEventType,
+        code: u16,
+        chars: &str,
+        flags: NSEventModifierFlags,
+    ) -> Retained<NSEvent> {
+        let chars = NSString::from_str(chars);
+        NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
+            kind, NSPoint::new(0.0, 0.0), flags, 0.0, 0, None,
+            &chars, &chars, false, code,
+        ).unwrap()
+    }
+
+    #[test]
+    fn native_keystrokes_share_shortcut_identity_and_system_reservations() {
+        let cmd = NSEventModifierFlags::Command;
+        for (code, chars, flags, expected) in [
+            (8, "C", cmd, "cmd+c"),
+            (18, "+", cmd, "cmd+1"),
+            (8, "j", cmd, "cmd+j"),
+            (8, "с", cmd, "cmd+c"),
+            (36, "\r", cmd, "cmd+enter"),
+            (76, "\u{3}", cmd, "cmd+enter"),
+            (123, "", cmd | NSEventModifierFlags::Option, "alt+cmd+left"),
+            (123, "", cmd | NSEventModifierFlags::Shift, "shift+cmd+left"),
+        ] {
+            for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
+                assert_eq!(
+                    crate::keystroke_for_event(&event(kind, code, chars, flags)),
+                    Some(Keystroke::parse(expected, Os::MacOs).unwrap()),
+                    "{kind:?}: {expected}"
+                );
+            }
+        }
+        let quit = crate::keystroke_for_event(&event(NSEventType::KeyDown, 12, "q", cmd)).unwrap();
+        assert!(quit.reserved(Os::MacOs).is_some());
+        let full_screen = crate::keystroke_for_event(&event(
+            NSEventType::KeyDown,
+            3,
+            "f",
+            cmd | NSEventModifierFlags::Control,
+        ))
+        .unwrap();
+        assert!(full_screen.reserved(Os::MacOs).is_some());
+        // Shifted printable events consult AppKit's keyboard layout services.
+        // Exercise those in an initialized main-thread host, not a libtest worker.
+    }
+
+    #[test]
+    fn non_keyboard_events_have_no_keystroke() {
+        let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::ApplicationDefined, NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags::empty(), 0.0, 0, None, 0, 0, 0,
+        ).unwrap();
+        assert_eq!(crate::keystroke_for_event(&event), None);
+    }
+
     #[test]
     fn function_keys() {
         assert_eq!(super::function_key(122), Some(1));

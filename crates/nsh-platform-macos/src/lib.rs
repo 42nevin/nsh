@@ -99,6 +99,7 @@ pub use crate::{
         set_components, set_ui_sets,
     },
     image::AssetBase,
+    keymap::keystroke_for_event,
     native::{ComponentContext, ComponentFactory, Components, NativeComponent},
     presenting::{native_view, presenting_view},
     text::CoreTextEngine,
