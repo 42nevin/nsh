@@ -7726,7 +7726,10 @@ mod tests {
 
     #[test]
     fn inline_root_keeps_its_window_ref_after_opening_a_detached_main() {
-        use nsh_core::platform::{Environment, Idiom, Os};
+        use nsh_core::{
+            desktop::{DesktopCommand, WindowMode, WindowRequest},
+            platform::{Environment, Idiom, Os},
+        };
 
         let context = crate::with_inline_root(nsh_core::element::EngineContext::default());
         let _context = context.enter();
@@ -7747,11 +7750,32 @@ mod tests {
                 if (currentWindow() !== surface) {
                     throw new Error("the detached main window replaced the inline root's ref");
                 }
+                surface.set({ title: "Host" });
+                surface.setMode("fullScreen");
                 return element("view");
             });
             "#,
         )
         .unwrap();
+        let commands: Vec<_> = host
+            .take_ops()
+            .ops
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Command {
+                    id: ROOT_ID,
+                    command: Command::Desktop(command),
+                } => Some(*command),
+                _ => None,
+            })
+            .collect();
+        assert!(matches!(
+            commands.as_slice(),
+            [
+                DesktopCommand::SetAttributes(attributes),
+                DesktopCommand::Request(WindowRequest::SetMode(WindowMode::FullScreen)),
+            ] if attributes.title.as_deref() == Some("Host")
+        ));
     }
 
     #[test]

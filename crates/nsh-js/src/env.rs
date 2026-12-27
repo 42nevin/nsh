@@ -1029,6 +1029,10 @@ pub(crate) fn displays(cx: *mut JsContext) -> JsValue {
     accessor(cx, Part::Displays)
 }
 
+pub(crate) fn window_state(cx: *mut JsContext) -> JsValue {
+    accessor(cx, Part::WindowState)
+}
+
 pub(crate) fn current(cx: *mut JsContext) -> Environment {
     (*env(cx).current.borrow()).unwrap_or_default()
 }

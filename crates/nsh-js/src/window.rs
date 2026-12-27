@@ -468,7 +468,7 @@ fn make_handle(cx: *mut JsContext, key: &str, id: NodeId, parent: JsValue) -> Js
 /// Whether node `id` is a window that is open (off the desktops the app
 /// root's ref is the app's one surface, which is always open).
 fn is_open(cx: *mut JsContext, id: NodeId) -> bool {
-    (id == ROOT_ID && !windows_supported(cx))
+    (id == ROOT_ID && (dom::inline_root(cx) || !windows_supported(cx)))
         || windows(cx).list.borrow().iter().any(|w| w.id == id)
         || windows(cx)
             .pending
@@ -635,12 +635,16 @@ fn bounds_arg(cx: *mut JsContext, v: JsValue) -> Option<Result<WindowFrame, Stri
 
 /// `WindowRef.state()` (owned; tracked).
 fn state_of(cx: *mut JsContext, id: NodeId) -> JsValue {
-    let signal = windows(cx)
-        .list
-        .borrow()
-        .iter()
-        .find(|w| w.id == id)
-        .map(|w| dup(cx, w.state));
+    let signal = if id == ROOT_ID && dom::inline_root(cx) && windows_supported(cx) {
+        Some(crate::env::window_state(cx))
+    } else {
+        windows(cx)
+            .list
+            .borrow()
+            .iter()
+            .find(|w| w.id == id)
+            .map(|w| dup(cx, w.state))
+    };
     match signal {
         Some(signal) => {
             let v = read(cx, signal);
@@ -1868,9 +1872,11 @@ fn current_ref_id(cx: *mut JsContext) -> Option<NodeId> {
         return node_of_key(cx, "main");
     }
     let Some(handle) = reactive::lookup(cx, context_key(cx)) else {
-        return (!dom::inline_root(cx))
-            .then(|| node_of_key(cx, "main"))
-            .flatten();
+        return if dom::inline_root(cx) {
+            Some(ROOT_ID)
+        } else {
+            node_of_key(cx, "main")
+        };
     };
     let id = key_node(cx, handle);
     free(cx, handle);
@@ -2460,13 +2466,18 @@ mod tests {
         host.eval_source(
             r#"
             import { effect, mount } from "nsh";
-            import { titleBar, windowState } from "nsh/desktop";
+            import { currentWindow, titleBar, windowState } from "nsh/desktop";
             import { element } from "nsh:rt";
 
             mount(() => {
                 if (windowState() !== null || titleBar().height !== 0) {
                     throw new Error("expected null / 0 in inline root");
                 }
+                const surface = currentWindow();
+                effect(() => {
+                    globalThis.inlineWidth = surface.state()?.bounds.size.width;
+                    globalThis.currentWidth = windowState()?.bounds.size.width;
+                });
                 return element("view");
             });
             effect(() => {
@@ -2474,6 +2485,20 @@ mod tests {
                     throw new Error("expected null / 0 in detached effect");
                 }
             });
+            "#,
+        )
+        .unwrap();
+        host.set_environment(&Environment {
+            os: Os::MacOs,
+            idiom: Idiom::Desktop,
+            window_state: Some(sample_state(840.0)),
+            ..Environment::default()
+        });
+        host.eval_source(
+            r#"
+            if (globalThis.inlineWidth !== 840 || globalThis.currentWidth !== 840) {
+                throw new Error("inline window state did not follow the host");
+            }
             "#,
         )
         .unwrap();
